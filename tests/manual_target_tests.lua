@@ -135,7 +135,7 @@ mmp={envidsr={[7]='Path'},waterenvs={}}
 function getRoomEnv()return 7 end
 
 local function prompt()triggers[combat_v2.prompt_trigger]()end
-local function npc(id,name,flags)return {id=id,name=name or 'an arctic wolf',attrib=flags or 'm'}end
+local function npc(id,name,flags,icon)return {id=id,name=name or 'an arctic wolf',attrib=flags or 'm',icon=icon}end
 local function room(id,area)
  gmcp.Room={Info={num=id,area=area,exits=graph[id]or{}}};handlers['gmcp.Room.Info']()
  gmcp.Room.Players={};handlers['gmcp.Room.Players']()
@@ -171,6 +171,35 @@ ready();check(#attacks()==2 and tostring(s.target.name)=='901','manual NPC repea
 receive('You have slain a curious beetle.');full({npc('902','a wolf')});ready()
 check(#attacks()==2 and not s.hunting.manual_target,'unknown area never falls back to global mobs after manual death')
 
+-- Live Aetolia reports Elds as m with face-angry-horns. The native hostile
+-- icon is automatic authority; an ordinary unreviewed m remains excluded.
+c,s=boot('not a catalog area');local eld={npc('903','a skittering azure eld','m','face-angry-horns')}
+full(eld)
+check(#attacks()==1 and tostring(s.target.name)=='903','BASH automatically attacks hostile-icon eld without manual targeting')
+ready();check(#attacks()==2 and tostring(s.target.name)=='903','automatic hostile-icon eld repeats until death')
+
+-- Multiple same-kind aggressive NPCs are one-kill units: finish the current
+-- ID, then select the survivor from a fresh FULL without another target command.
+c,s=boot('not a catalog area');local two_eld={
+ npc('903','a skittering azure eld','m','face-angry-horns'),
+ npc('904','a skittering azure eld','m','face-angry-horns')
+}
+full(two_eld)
+check(#attacks()==1 and tostring(s.target.name)=='903','automatic hostile-icon selection starts deterministic first eld')
+ready();check(#attacks()==2 and tostring(s.target.name)=='903','living current eld is retained')
+receive('You have slain a skittering azure eld.');full({two_eld[2]});ready()
+check(#attacks()==3 and tostring(s.target.name)=='904','fresh FULL continues automatically to second eld after first kill')
+
+-- Normal autobash occupancy policy still wins over aggressive metadata.
+c,s=boot('not a catalog area')
+gmcp.Room.Players={{name='Other'}};handlers['gmcp.Room.Players']()
+full({npc('905','a skittering azure eld','mV')})
+check(#attacks()==0,'automatic mV BASH does not attack while another player is present')
+
+-- Unknown-area ordinary monsters remain outside automatic authority.
+c,s=boot('not a catalog area');full({npc('906','a curious beetle','m')})
+check(#attacks()==0,'unknown-area ordinary m NPC still requires catalog or explicit selection')
+
 -- Higher-priority approved competitor cannot steal a lower-priority explicit choice.
 local rivals={npc('101','a blackened darkwalker'),npc('202','a gnarled spirit')}
 c,s=boot('Drakuum');full(rivals);check(tostring(s.target.name)=='101','baseline catalog priority')
@@ -197,7 +226,7 @@ for _,query in ipairs({'missing','spirit'})do
  combat_v2_set_target(query);full(list);ready();check(#attacks()==0 and s.hunting.manual_target and s.hunting.manual_target.hold,'absent/ambiguous query holds')
  selected('301',list);ready();check(tostring(s.target.name)=='301'and #attacks()>=1,'explicit replacement recovers hold')
 end
-for _,it in ipairs({npc('401','a guard'),npc('401','a loyal beast'),npc('401','a warhorse'),npc('401','a roc'),npc('401','Khabarak, the jeweler'),npc('401','a beetle','mx'),npc('401','a beetle','mV'),npc('401','Player','p'),npc('401','a beetle',''),npc('401','a beetle','md')})do
+for _,it in ipairs({npc('401','a guard'),npc('401','a loyal beast'),npc('401','a warhorse'),npc('401','a roc'),npc('401','Khabarak, the jeweler'),npc('401','a beetle','mx'),npc('401','Player','p'),npc('401','a beetle',''),npc('401','a beetle','md')})do
  c,s=boot();full({});combat_v2_set_target('401');full({it,npc('402')});ready()
  check(#attacks()==0,'hard exclusion holds even with ordinary eligible competitor: '..it.name..'/'..it.attrib)
 end
@@ -262,5 +291,18 @@ check(tostring(s.target.name)=='202','cv2 target word keyword uses numeric execu
 check(attacks()[#attacks()].command:find('combo 202 ',1,true)~=nil,'never send raw keyword')
 local before=#attacks();combat_v2_set_target('narled');ready()
 check(#attacks()==before and s.hunting.manual_target.hold,'substring is not a whole-word target')
+
+-- A mid-connection reload receives fresh Vitals but normally no new Status.
+-- Exact character/class agreement must rebuild the class scope without
+-- pretending the handoff itself was a newly emitted Status packet.
+combat_v2=nil;gmcp={Char={Status={class='Earthcaller',name='Self'},Vitals={hp='100',maxhp='100',balance='1',equilibrium='1',left_arm='1',right_arm='1'}}}
+clock=200;handlers={};triggers={};aliases={};timers={};sent={};nextid=0;gmcp_sent={};room_refresh=false;auto_room_items=nil
+configure_native();realdofile(root..'bootstrap.lua')
+local handoff=combat_v2.current.class_observations
+combat_v2.current.connected=true;combat_v2.current.player.class='Earthcaller';combat_v2.current.policy.self_name='Self'
+check(handoff.class==nil,'reload begins without fabricated current-class receipt')
+handlers['gmcp.Char.Vitals']()
+check(handoff.class and handoff.class.value=='Earthcaller','fresh Vitals bridges exact cached current character/class')
+check(handoff.cache['Char.Status.LiveHandoff']~=nil and handoff.cache['Char.Status']==nil,'reload handoff provenance remains distinct from genuine Status')
 realprint('PASS manual-target actual-bootstrap assertions='..count)
 

@@ -76,6 +76,21 @@ local function equipment(s,shield)
  local tracked=c and e.observer and o and contract and contract.continuity_verified==true and contract.semantics_verified==true and contract.observer==c.observer and contract.version==c.version and contract.adapter==M.version and c.version==o.version and c.observer==o.observer_version and c.adapter==M.version and c.session==o.session and c.life==o.life and c.epoch==o.epoch
  return d and d.epoch==e.epoch and finite(d.at) and now()>=d.at and (tracked or now()-d.at<=30) and d.wielded==true and d.calcified==true and d.bound_to_self==true and (not shield or d.shield_wielded==true)
 end
+-- In BASH, server-pushed Vitals wield slots are the authoritative current hand
+-- state. Do not freeze behind an inventory/WEAPONPROBE round-trip when GMCP
+-- already shows the required weapon and shield. PvP keeps strict proof above.
+local function bash_wield_ready(s)
+ local e=M.state(s);local n=e.native
+ if s.mode~='BASH'or not M.active(s)or not n or not n.arms or not yes(n.arms.left)or not yes(n.arms.right)then return false end
+ local left,right=n.wield and n.wield.left,n.wield and n.wield.right
+ for _,pair in ipairs({{left,right},{right,left}})do
+  local weapon,shield=pair[1],pair[2]
+  if weapon and shield and (weapon.kind=='crozier'or weapon.kind=='warpick')and shield.kind=='shield'
+   and weapon.record and shield.record and weapon.record.source=='Char.Vitals'and shield.record.source=='Char.Vitals'
+   and weapon.record.epoch==e.epoch and shield.record.epoch==e.epoch then return true end
+ end
+ return false
+end
 function M.resource(s,key,value,maximum,w)
  if not ({fervour=true,impurity=true,fragments=true})[key] or not witness(s,w,'native-resource') or not finite(value) or value<0 or not finite(maximum) or maximum<=0 then return false end
  -- Fragmentation can overflow maximum; do not truncate genuine fragment facts.
@@ -96,6 +111,21 @@ end
 -- Lavacoat is an equipment effect, NOT an invented canonical defense ID.
 function M.text(s,line,live,w)
  if live~=true or not witness(s,w,'native-text') or type(line)~='string' then return false end
+ local e=M.state(s)
+ local raze_target=line:match('^You use Subjugation Raze %(failure%) on ([A-Za-z]+)%.$')
+ if raze_target and s.target and lower(raze_target)==lower(s.target.name) then
+  e.raze_receipt={target=raze_target,generation=s.target_generation,at=w.at};return true
+ end
+ local rr=e.raze_receipt
+ if rr and rr.generation==s.target_generation and lower(rr.target)==lower(s.target and s.target.name)
+  and finite(rr.at) and w.at>=rr.at and w.at-rr.at<=2
+  and line=='You lash out at '..rr.target..' with a cavalry shield but find no protective barriers to eliminate.' then
+  s.target.earth_facts=s.target.earth_facts or {}
+  for _,key in ipairs({'shield','rebounding'})do
+   s.target.earth_facts[key]={value=false,generation=s.target_generation,at=w.at,confidence=1,source='correlated native Raze absence'}
+  end
+  e.raze_receipt=nil;return true
+ end
  local n,max=line:match('^Your swarm contains (%d+) fragments of a maximum (%d+)%.$')
  if n then return M.resource(s,'fragments',tonumber(n),tonumber(max),{source='native-resource',at=w.at,session=w.session,epoch=w.epoch})end
  local d=M.state(s).equipment
@@ -128,8 +158,24 @@ local function target(s)
 end
 local function fact(s,k)
  local f=(s.target.earth_facts or {})[k]
- if f and f.generation==s.target_generation and finite(f.at) and now()>=f.at and now()-f.at<=5 and finite(f.confidence) and f.confidence>=.9 then return f.value end
+ local training=s.training and s.training.enabled==true and s.training.generation==s.target_generation
+  and s.training.room==s.room.id and lower(s.training.target)==lower(s.target and s.target.name)
+ local ttl=training and 15 or 5
+ if f and f.generation==s.target_generation and finite(f.at) and now()>=f.at and now()-f.at<=ttl and finite(f.confidence) and f.confidence>=.9 then return f.value end
+ local t=s.target or {};local key=k
+ if k~='shield' and k~='rebounding' and k~='prone' then key='aff:'..k:gsub('%s+','_')end
+ local evidence=(t.evidence or {})[key]
+ if evidence and evidence.generation==s.target_generation and finite(evidence.time) and now()>=evidence.time and now()-evidence.time<=ttl
+  and finite(evidence.confidence) and evidence.confidence>=.9 then
+  if k=='shield' or k=='rebounding' or k=='prone' then return t[k]==true end
+  return (t.afflictions or {})[k:gsub('%s+','_')]==true
+ end
  return nil
+end
+local function scoped_training(s)
+ local t=s.training
+ return t and t.enabled==true and t.generation==s.target_generation and t.room==s.room.id
+  and lower(t.target)==lower(s.target and s.target.name)
 end
 -- A remembered loadout is intent only. Every admission still needs continuous
 -- inventory/probe authority, explicit slots and both genuinely functional arms.
@@ -152,14 +198,46 @@ local function rewield(s)
  if counts[item.name]~=1 or counts[shield.name]~=1 then return nil end
  for _,side in ipairs({'left','right'})do
   local slot=n.wield[side];local expected=intent[side]
-  if not slot or not expected or (slot.token~='empty' and slot.token~=expected.token) then return nil end
+  if not slot or not expected then return nil end
  end
- -- Always restore the weapon first; never submit two balance-consuming WIELDs.
+ -- Always restore/replace the weapon first; never submit two balance-consuming WIELDs.
  for _,side in ipairs({intent.weapon_side,intent.shield_side})do
-  if n.wield[side].token=='empty' then
+  if n.wield[side].token~=intent[side].token then
    local expected=intent[side]
    local a=action(s,'rewield','WIELD '..expected.id..' '..side:upper(),'restore exact previously verified loadout',nil)
    a.wield_side=side;a.wield_token=expected.token;a.wield_label=n.items[expected.id].name
+   return a
+  end
+ end
+end
+-- If scope invalidation erased the remembered loadout, recover only from a
+-- unique, explicit inventory weapon and shield. This is BASH-only and still
+-- uses the Runner's one-command physical settlement path.
+local function discover_wield(s)
+ local e=M.state(s);local n=e.native;local aff=s.player.afflictions or {}
+ if s.mode~='BASH'or not n or not n.inventory or not n.items or not n.arms
+  or not yes(n.arms.left)or not yes(n.arms.right)then return nil end
+ for _,side in ipairs({'left_arm','right_arm'})do
+  if aff[side..'_crippled']or aff[side..'_broken']or aff[side..'_mangled']then return nil end
+ end
+ local weapons,shields={},{}
+ for id,it in pairs(n.items)do
+  local label=lower(it.name)
+  if label:match('%f[%a]crozier%f[%A]')or label:match('%f[%a]warpick%f[%A]')then weapons[#weapons+1]={id=id,label=it.name}end
+  if label:match('%f[%a]shield%f[%A]')then shields[#shields+1]={id=id,label=it.name}end
+ end
+ if #weapons~=1 or #shields~=1 then return nil end
+ local left,right=n.wield.left,n.wield.right
+ if not left or not right then return nil end
+ local weapon_side=(right.kind=='crozier'or right.kind=='warpick')and'right'or left.kind=='shield'and'right'or'left'
+ local shield_side=weapon_side=='left'and'right'or'left'
+ local wanted={{side=weapon_side,item=weapons[1],kind=lower(weapons[1].label):find('warpick',1,true)and'warpick'or'crozier'},
+  {side=shield_side,item=shields[1],kind='shield'}}
+ for _,row in ipairs(wanted)do
+  local token=row.kind..row.item.id
+  if n.wield[row.side].token~=token then
+   local a=action(s,'rewield','WIELD '..row.item.id..' '..row.side:upper(),'restore unique GMCP/inventory BASH loadout',nil)
+   a.wield_side=row.side;a.wield_token=token;a.wield_label=row.item.label
    return a
   end
  end
@@ -175,13 +253,27 @@ function M.choose(s)
  local p=s.player;local aff=p.afflictions or {}
  if p.prone or yes(p.mounted) or aff.paralysis or aff.paralysed or aff.entangled or aff.fallen or aff.asleep or aff.disfigured or aff.disfigurement or aff.left_arm_broken or aff.right_arm_broken then return wait('physical readiness unresolved')end
  local name=target(s);if not name then return wait('fresh typed eligible target required')end
- if not equipment(s,true) then return rewield(s) or wait('fresh wielded bound calcified weapon and shield required')end
- -- Observed protection is never ignored; unknown is closed for PvP.
+ if not equipment(s,true)and not bash_wield_ready(s)then
+  if s.mode=='BASH'then
+   local recovery=rewield(s)or discover_wield(s)
+   if recovery then return recovery end
+   -- Do not freeze on incomplete or differently-shaped GMCP equipment. Let
+   -- Aetolia authoritatively accept/reject QUASH.
+  else
+   return wait('fresh wielded bound calcified weapon and shield required')
+  end
+ end
+ -- Observed protection is never ignored. A reporting dummy may use one
+ -- diagnostic Raze to establish explicit absence; ordinary PvP stays closed.
  local shield,rebound=fact(s,'shield'),fact(s,'rebounding')
  if s.target.shield==true then shield=true end;if s.target.rebounding==true then rebound=true end
  if shield==true or rebound==true then
   if M.known(s,'raze') then return action(s,'raze','SHIELD RAZE '..name,'observed protection; native Raze','raze')end
   return wait('protection observed; Raze unlearned')
+ end
+ if scoped_training(s) and (shield==nil or rebound==nil) then
+  if M.known(s,'raze') then return action(s,'raze','SHIELD RAZE '..name,'scoped training protection probe; native Raze','raze')end
+  return wait('training protection unknown; Raze unlearned')
  end
  if s.mode=='BASH' then
   if not M.known(s,'quash') then return wait('fresh learned Quash required')end
@@ -200,12 +292,29 @@ function M.choose(s)
   return action(s,'fragment','OSSO FRAGMENT '..name,'observed target mana strictly below 45 percent','fragmentation',nil,{fragments=500})
  end
  if fact(s,'prone')==true and M.known(s,'deface') then return action(s,'deface','SHIELD DEFACE '..name,'observed prone; no invented affliction damage bonus','deface')end
+ local training=scoped_training(s)
+ if training then
+  local e=M.state(s)
+  if e.pressure_generation~=s.target_generation then e.pressure_generation=s.target_generation;e.pressure_started=false;e.pressure_cursor=1 end
+  if not e.pressure_started and M.known(s,'beset') then
+   return action(s,'beset','BESET '..name,'scoped reporting-dummy pressure opener','beset')
+  end
+  if e.pressure_started and M.known(s,'subdue') then
+   local pressure={'hypochondria','lethargy','stupidity','agony','self loathing','justice','recklessness','dementia','paranoia'}
+   local cursor=math.max(1,math.min(#pressure,tonumber(e.pressure_cursor)or 1))
+   local affliction=pressure[cursor]
+   return action(s,'subdue','SUBDUE '..name..' '..affliction,'scoped reporting-dummy rotating lock pressure; step '..cursor,'subdue',{equilibrium=true,left_arm_balance=true,right_arm_balance=true})
+  end
+ end
  -- AC2 lock/subdue recipe; explicit observed absence only, never unknown=false.
  local order={'anorexia','hypochondria','lethargy','stupidity','agony','self loathing','justice','recklessness','dementia','paranoia'}
  if M.known(s,'subdue') then
   for _,affliction in ipairs(order)do
    local legal=affliction~='anorexia' or fact(s,'asthma')==true and fact(s,'slickness')==true
-   if legal and fact(s,affliction)==false then return action(s,'subdue','SUBDUE '..name..' '..affliction,'AC2 lock recipe; fresh absent '..affliction,'subdue',{equilibrium=true,left_arm_balance=true,right_arm_balance=true})end
+   if legal and (fact(s,affliction)==false or scoped_training(s) and fact(s,affliction)~=true) then
+    local reason=scoped_training(s) and 'scoped reporting-dummy lock route; '..affliction..' not yet confirmed' or 'AC2 lock recipe; fresh absent '..affliction
+    return action(s,'subdue','SUBDUE '..name..' '..affliction,reason,'subdue',{equilibrium=true,left_arm_balance=true,right_arm_balance=true})
+   end
   end
  end
  if M.known(s,'beset') and fact(s,'asthma')==false then return action(s,'beset','BESET '..name,'observed asthma absence; no assumption that delivery succeeds','beset')end
@@ -232,14 +341,17 @@ function M.issued(s,a)
   if not M.resource_commit(s,graft_token)then M.resource_release(s,graft_token);return false,'Graft fragment commit denied'end
  end
  if a and a.class=='earthcaller' then for resource in pairs(a.earth_cost or {})do M.state(s).resources[resource]=nil end end
- if not a or (a.name~='earth_quash' and a.name~='earth_rewield' and a.name~='earth_graft') then return end
+ local attack=a and (a.name=='earth_raze' or a.name=='earth_beset' or a.name=='earth_subdue')
+ if not a or (not attack and a.name~='earth_quash' and a.name~='earth_rewield' and a.name~='earth_graft') then return end
  local o=s.class_observations;local item=s.room.items[tostring(s.target.name)]
  M.state(s).physical={action=deep(a),seq=o.sequence,epoch=M.state(s).epoch,
   session=o.session,life=o.life,scope_epoch=o.epoch,character=o.character,
   generation=s.target_generation,target=tostring(s.target.name),room=s.room.id,
   label=item and item.name,dispatching=true}
  local t=M.state(s).physical
- if a.name=='earth_graft' then
+ if attack then
+  t.attack={seq=o.sequence,at=now(),channel=a.name=='earth_raze' and 'balance' or 'equilibrium'}
+ elseif a.name=='earth_graft' then
   t.graft={seq=o.sequence,at=now(),channel='equilibrium',token=graft_token}
   M.state(s).graft={status='unknown',drain_possible=true,reason='activation issued; awaiting native status'}
  elseif a.name=='earth_rewield' then
@@ -308,7 +420,12 @@ local function physical_observe(s,source,raw,record)
  local t=M.state(s).physical;if not t then return end
  local o=s.class_observations;local issued=o and o.issued
  local runtime=M.runtime
- if runtime and runtime.current==s and (runtime.mode~='BASH' or runtime.runner.mode~='BASH' or s.mode~='BASH') then t.unknown='OFF/mode changed';return end
+ if runtime and runtime.current==s then
+  if t.attack then
+   if runtime.mode~=s.mode or runtime.runner.mode~=s.mode
+    or (s.mode~='FULL_AUTO' and s.mode~='ASSIST' and s.mode~='SHADOW') then t.unknown='OFF/mode changed';return end
+  elseif runtime.mode~='BASH' or runtime.runner.mode~='BASH' or s.mode~='BASH' then t.unknown='OFF/mode changed';return end
+ end
  if not issued or issued~=t.issued or issued.id~=t.id or issued.class~='Earthcaller' or issued.seq~=t.seq
   or issued.action.class~='earthcaller' or issued.action.generation~=t.generation
   or issued.action.command~=t.action.command or issued.action.name~=t.action.name
@@ -318,6 +435,47 @@ local function physical_observe(s,source,raw,record)
   or not physical_scope(s,t) then t.unknown='issued identity/scope/target changed';return end
  t.id=t.id or issued.id;if t.id~=issued.id then t.unknown='issued identity changed';return end
  if record.seq<=t.seq or t.unknown then return end
+ if t.attack then
+  local leg=t.attack
+  if source=='native.text' and type(raw)=='string' then
+   local line=raw:gsub(string.char(27)..'%[[%d;]*m',''):match('^%s*(.-)%s*$')
+   local name=t.action.name
+   local receipt_target
+   if name=='earth_raze' then
+    receipt_target=line:match('^You use Subjugation Raze on ([A-Za-z]+)%.$')
+     or line:match('^You use Subjugation Raze %(failure%) on ([A-Za-z]+)%.$')
+   elseif name=='earth_beset' then receipt_target=line:match('^You use Subjugation Beset on ([A-Za-z]+)%.$')
+   elseif name=='earth_subdue' then receipt_target=line:match('^You use Subjugation Subdue on ([A-Za-z]+)%.$') end
+   if receipt_target and lower(receipt_target)==lower(t.target) then
+    if leg.ack or record.at-leg.at>8 then t.unknown='duplicate/late Earthcaller attack ACK';return end
+    leg.ack=record.seq
+    if name=='earth_beset' then
+     M.state(s).pressure_generation=s.target_generation;M.state(s).pressure_started=true;M.state(s).pressure_cursor=1
+    elseif name=='earth_subdue' then
+     local pressure={'hypochondria','lethargy','stupidity','agony','self loathing','justice','recklessness','dementia','paranoia'}
+     local delivered=t.action.command:match('^SUBDUE%s+%S+%s+(.+)$')
+     for i,v in ipairs(pressure)do if v==delivered then M.state(s).pressure_cursor=i%#pressure+1;break end end
+    end
+   elseif line:match('^You use Subjugation ') and not leg.ack then t.unknown='foreign Earthcaller action';return end
+  elseif source=='Char.Vitals' and type(raw)=='table' then
+   local value=raw[leg.channel]
+   if value==0 or value=='0' or value==false then
+    if leg.recovered then t.unknown='foreign second Earthcaller channel loss';return end
+    leg.loss=leg.loss or record.seq
+   elseif yes(value) and leg.loss then leg.recovered=leg.recovered or record.seq
+   elseif value~=nil and not yes(value) then t.unknown='malformed Earthcaller attack channel';return end
+  elseif source=='native.prompt' and not t.dispatching
+   and leg.transport and leg.ack and leg.loss and leg.recovered
+   and record.seq>leg.ack and record.seq>leg.recovered and yes(s.player[leg.channel]) then
+   leg.state='physical-settled';leg.settled_seq=record.seq
+   o.issued=nil;M.state(s).physical=nil
+   if runtime and runtime.current==s then
+    runtime.class_router.sync_transport(s);runtime.runner.waiting=false;runtime.runner.saw_unready=false
+    runtime.tick('earthcaller_attack_settled')
+   end
+  end
+  return
+ end
  if t.graft then
   local leg=t.graft;local n=M.state(s).native
   if source=='native.text' and type(raw)=='string' then
@@ -384,7 +542,14 @@ local function physical_observe(s,source,raw,record)
    if not leg or leg.ack or leg.loss or leg.rejected or record.seq<=leg.seq or record.at-leg.at>8 then t.unknown='unowned/late/conflicting capacity rejection';return end
    leg.rejected=record.seq
   end
-  if line:match('^You use ') then
+  local quash_target=line:match('^You arc an elegant crozier towards (.-), barbarous slivers of calcified bone leaping from the weapon to viciously shred its skin%.$')
+  if quash_target then
+   local leg=t.quash
+   if lower(quash_target)~=lower(tostring(t.label))or not leg or leg.ack or leg.rejected or record.seq<=leg.seq or record.at-leg.at>8 then
+    t.unknown='foreign/duplicate/late Quash receipt';return
+   end
+   leg.ack=record.seq
+  elseif line:match('^You use ') then
    local leg
    if line=='You use Subjugation Quash on '..tostring(t.label)..'.' then leg=t.quash
    elseif line=='You use Subjugation Splinter.' then leg=t.splinter end
@@ -484,9 +649,18 @@ local function native(s)
  return e.native
 end
 local function wield(v)
- if type(v)~='string' then return nil end
- local kind,id=v:match('^(%a+)(%d+)$')
- return id and {kind=kind,id=id,token=v} or {token=v}
+ local text,id
+ if type(v)=='table'then
+  id=v.id or v.item_id or v.item or v.num
+  text=v.name or v.label or v.item_name or v.type or id
+ elseif type(v)=='string'or type(v)=='number'then text=v end
+ if text==nil then return nil end
+ text=tostring(text);id=id and tostring(id):match('(%d+)')or text:match('(%d+)')
+ local label=text:lower();local kind
+ for _,name in ipairs({'crozier','warpick','shield'})do
+  if label:match('%f[%a]'..name..'%f[%A]')or label:match('^'..name..'%d+$')then kind=name;break end
+ end
+ return {kind=kind,id=id,token=kind and id and kind..id or text,raw=v}
 end
 local function resource_observation(s,key,receipt,record,reason)
  for _,token in pairs(M.state(s).reservations or {})do
@@ -567,12 +741,23 @@ function M.observe(s,source,raw,record)
    e.mana=finite(value) and value>=0 and {value=value,maximum=maximum,at=record.at,seq=record.seq} or nil
   end
   n.arms=n.arms or {}
-  for side,key in pairs({left='left_arm',right='right_arm'})do if raw[key]~=nil then n.arms[side]=raw[key] end end
-  for side,key in pairs({left='wield_left',right='wield_right'})do
-   if raw[key]~=nil then
-    local v=wield(raw[key]);if v then v.record=record end;n.wield[side]=v
+  for side,keys in pairs({left={'leftarm','left_arm'},right={'rightarm','right_arm'}})do
+   for _,key in ipairs(keys)do if raw[key]~=nil then n.arms[side]=raw[key];break end end
+  end
+  for side,keys in pairs({left={'wield_left','leftwield','leftwield_name'},right={'wield_right','rightwield','rightwield_name'}})do
+   local payload
+   if raw[keys[1]]~=nil then payload=raw[keys[1]]
+   elseif raw[keys[2]]~=nil then payload={id=raw[keys[2]],name=raw[keys[3]]}
+   elseif raw[keys[3]]~=nil then payload=raw[keys[3]] end
+   if payload~=nil then
+    local v=wield(payload)
+    if v and not v.kind and v.id and n.items[v.id]then
+     local label=lower(n.items[v.id].name)
+     for _,name in ipairs({'crozier','warpick','shield'})do if label:match('%f[%a]'..name..'%f[%A]')then v.kind=name;v.token=name..v.id;break end end
+    end
+    if v then v.record=record end;n.wield[side]=v
     local intent=n.loadout
-    if intent and (not v or v.token~='empty' and v.token~=intent[side].token) then
+    if intent and (not v or s.mode~='BASH'and v.token~='empty'and v.token~=intent[side].token) then
      n.loadout=nil;if e.physical and e.physical.rewield then e.physical.unknown='loadout slot intent revoked' end
     end
    end
@@ -704,11 +889,17 @@ end
 -- Eligibility is derived from the existing Core policy/current FULL on EVERY
 -- admission, not from a timer or from absence of arbitrary loyal/player flags.
 function M.certify_target(s,check)
- if type(check)~='function' or not M.active(s) or s.mode~='BASH' then return false end
- local q=s.hunting and s.hunting.area_snapshot
- local t=s.target;local id=t and tostring(t.name or '')
- if not q or not check(s) then if t then t.earth_evidence=nil end;return false end
- t.earth_evidence={source='canonical-full-policy',generation=s.target_generation,room=s.room.id,at=q.at,kind='npc',player=false,loyal=false,protected=false,eligible=true,check=check}
+ if type(check)~='function' or not M.active(s) then return false end
+ local t=s.target
+ if not t or not check(s) then if t then t.earth_evidence=nil end;return false end
+ if s.mode=='BASH' then
+  local q=s.hunting and s.hunting.area_snapshot
+  if not q then t.earth_evidence=nil;return false end
+  t.earth_evidence={source='canonical-full-policy',generation=s.target_generation,room=s.room.id,at=q.at,kind='npc',player=false,loyal=false,protected=false,eligible=true,check=check}
+  return true
+ end
+ if s.mode~='FULL_AUTO' and s.mode~='ASSIST' and s.mode~='SHADOW' then t.earth_evidence=nil;return false end
+ t.earth_evidence={source='canonical-full-policy',generation=s.target_generation,room=s.room.id,at=now(),kind='player',player=true,loyal=false,protected=false,eligible=true,check=check}
  return true
 end
 -- The existing Runner binding supplies the canonical runtime. No new hooks/IO.
@@ -716,11 +907,16 @@ function M.bind_runtime(c,policy)
  if type(c)~='table' or not c.class_router or c.class_router.modules.Earthcaller~=M or type(policy)~='function' or not c.policy or c.policy.attack_allowed~=policy or not c.areas or not c.mobs then return false end
  M.runtime=c
  M.target_check=function(s)
-  if combat_v2~=c or c.current~=s or c.class_router.modules.Earthcaller~=M or c.policy.attack_allowed~=policy or s.player.class~='Earthcaller' or s.mode~='BASH' then return false end
-  local t,h,q=s.target,s.hunting,s.hunting and s.hunting.area_snapshot
+  if combat_v2~=c or c.current~=s or c.class_router.modules.Earthcaller~=M or c.policy.attack_allowed~=policy or s.player.class~='Earthcaller' then return false end
+  local t=s.target
+  if s.mode~='BASH' then
+   local p=s.policy;local id=t and tostring(t.name or ''):lower()
+   return (s.mode=='FULL_AUTO' or s.mode=='ASSIST' or s.mode=='SHADOW') and p and p.players_known==true and p.players_room==s.room.id and id and id:match('^[a-z]+$')~=nil and p.players[id]==true and id~=p.self_name and t.dead~=true
+  end
+  local h,q=s.hunting,s.hunting and s.hunting.area_snapshot
   local id=t and tostring(t.name or '');local item=s.room.items[id]
   if not h or not q or not c.areas.fresh(s) or h.area_recovery or h.verified_generation~=s.target_generation or not item or t.dead or (h.killed_ids or {})[id] or not id:match('^%d+$') then return false end
-  if item.attrib~='m' and not(item.attrib=='' and item.icon=='monster') then return false end
+  if item.attrib~='m'and item.attrib~='mV'and not(item.attrib=='' and item.icon=='monster')then return false end
   if item.icon and item.icon~='monster' and item.icon~='face-angry-horns' then return false end
   local label=tostring(item.name or ''):lower()
   if label:find('guard',1,true) or label:find('loyal',1,true) or (label:find('%f[%a]mounts?%f[%A]') or label:find('%f[%a]mounted%f[%A]')) or label:find('horse',1,true) or label:find('steed',1,true) or label:find('%f[%a]rocs?%f[%A]') then return false end

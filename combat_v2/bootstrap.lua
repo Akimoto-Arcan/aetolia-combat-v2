@@ -44,8 +44,14 @@ local class_modules={Monk=c.monk}
 for _,name in ipairs({"Wayfarer","Earthcaller","Infiltrator","Archivist","Shapeshifter"})do local k=name:lower();c[k]=dofile(root..k..".lua");class_modules[name]=c[k]end
 c.class_router=dofile(root.."class_router.lua").new(class_modules)
 c.class_observers=dofile(root.."class_observers.lua");c.class_observers.attach(c.current,class_modules)
+c.combat_curatives=dofile(root.."combat_curatives.lua");c.combat_curatives.attach(c.current)
 local function class_ingress(source,raw)
  local accepted=c.class_observers.ingress(c.current,source,raw)
+ if accepted then
+  c.combat_curatives.scope(c.current)
+  local record=c.current.class_observations.cache[source]
+  if record then c.combat_curatives.ingress(c.current,record)end
+ end
  c.class_router.observe_defense(c.current,source)
  if c.survival_arbiter and c.survival_arbiter.settle then c.survival_arbiter.settle(c)end
  return accepted
@@ -708,7 +714,7 @@ function combat_v2_tick()
    end
    s.hunting.defensive_selected=nil;s.hunting.area_dirty=true
   end
-  if (s.hunting.preset or s.hunting.defensive or s.hunting.defensive_selected or s.hunting.manual_target)and s.hunting.area_dirty then
+  if (s.hunting.area_auto or s.hunting.preset or s.hunting.defensive or s.hunting.defensive_selected or s.hunting.manual_target)and s.hunting.area_dirty then
    local r=c.runner
    if combat_v2_priority_held()then return false,"priority waits for action settlement"end
    local scan=s.hunting.ih
@@ -858,6 +864,19 @@ function combat_v2_defense(cmd)
  print("Class emergency skills require live AB verification; none auto-enabled")
  return true
 end
+function combat_v2_curatives(action)
+ action=tostring(action or 'status'):lower():match('^%s*(.-)%s*$')
+ if action==''then action='status'end
+ if action=='catalog'then
+  for _,entry in ipairs(c.combat_curatives.catalog())do
+   print(entry.class..': '..entry.owner..'; executable=false; '..entry.note)
+  end
+  return true
+ elseif action~='status'then return false,'cv2 curatives status|catalog'end
+ local d=c.combat_curatives.status(c.current)
+ print('CURATIVES: '..d.mode..'; passive='..tostring(d.passive)..'; protocols='..d.protocols..'; evidence='..d.evidence..'; '..d.summary)
+ return true,d
+end
 function combat_v2_set_curing(on) local ok,why=c.curing.set(c.cure,c.current,on==true);refresh();return ok,why end
 function combat_v2_reset_wait()
  -- Deliberate manual recovery; never release wait from a timer alone.
@@ -911,6 +930,9 @@ end
 function combat_v2_status()
  local s=c.current;print("Combat V2 "..c.mode.." route="..s.config.route.." target="..tostring(s.target.name).." status="..tostring(c.runner.status))
  print("sent="..s.stats.sent.." observations="..s.stats.observed.." kills="..s.hunting.kills.." queued="..#s.hunting.queue.." last vitals="..tostring(s.vitals_at))
+ local v=gmcp and gmcp.Char and gmcp.Char.Vitals or {};print("GMCP leftwield="..tostring(v.leftwield).." ("..tostring(v.leftwield_name)..") rightwield="..tostring(v.rightwield).." ("..tostring(v.rightwield_name)..")")
+ local e=s.earthcaller and c.earthcaller.state(s);local w=e and e.native and e.native.wield or {};print("Earthcaller wield_left="..tostring(w.left and w.left.token).." wield_right="..tostring(w.right and w.right.token))
+ local d=c.combat_curatives.status(s);print('curatives='..d.mode..' passive; FIRSTAID routine owner; verified protocols='..d.protocols)
 end
 function combat_v2_trace(n)
  local h=c.current.history;n=math.min(100,math.max(1,tonumber(n) or 12))
@@ -923,7 +945,22 @@ local function handler(event,fn)
  survival_events[#survival_events+1]={id=id,event=event,fn=fn}
 end
 handler("gmcp.Char.Status",function()class_ingress("Char.Status",gmcp.Char.Status);buff_snapshot("gmcp.Char.Status");c.buffs.race_status(c.current,(gmcp.Char.Status or {}).race);c.defense.numb_observe(c,"status",gmcp.Char.Status);combat_v2_tick()end)
-handler("gmcp.Char.Vitals",function() class_ingress("Char.Vitals",gmcp.Char.Vitals);buff_snapshot("gmcp.Char.Vitals");c.state.sync_gmcp(c.current,gmcp);if c.current.player.dead then if c.minigames then c.minigames.stop("dead; minigames disabled")end;c.current.hunting.manual_target=nil;c.current.hunting.manual_certificate=nil end;if c.current.player.dead and c.current.hunting.area_auto_intent then c.current.hunting.area_auto_suspended='dead; fresh BASH intent required';c.current.hunting.auto_certificate=nil;c.current.hunting.verified_generation=nil end;c.buffs.vitals(c.current,gmcp.Char.Vitals or {});c.buff_sensory_vitals(gmcp.Char.Vitals or {});c.defense.numb_observe(c,"vitals",gmcp.Char.Vitals);combat_v2_tick() end)
+handler("gmcp.Char.Vitals",function()
+ -- Char.Status is normally emitted only at login/class changes, so a mid-
+ -- connection reload otherwise waits forever. A genuinely new Vitals event
+ -- may bridge the existing Status payload only when exact character/class,
+ -- connection, life, and current native scope all agree. Its distinct source
+ -- keeps this evidence honest: it is not presented as a new Status event.
+ local o=c.current.class_observations;local status=gmcp.Char and gmcp.Char.Status or {}
+ local expected=tostring(c.current.policy and c.current.policy.self_name or ''):lower()
+ local observed=tostring(status.name or ''):lower()
+ if o and not o.class and c.current.connected==true and not c.current.player.dead
+  and type(status.class)=='string'and status.class~=''
+  and status.class==c.current.player.class and expected~=''and observed==expected then
+  class_ingress("Char.Status.LiveHandoff",status)
+ end
+ class_ingress("Char.Vitals",gmcp.Char.Vitals);buff_snapshot("gmcp.Char.Vitals");c.state.sync_gmcp(c.current,gmcp);if c.current.player.dead then if c.minigames then c.minigames.stop("dead; minigames disabled")end;c.current.hunting.manual_target=nil;c.current.hunting.manual_certificate=nil end;if c.current.player.dead and c.current.hunting.area_auto_intent then c.current.hunting.area_auto_suspended='dead; fresh BASH intent required';c.current.hunting.auto_certificate=nil;c.current.hunting.verified_generation=nil end;c.buffs.vitals(c.current,gmcp.Char.Vitals or {});c.buff_sensory_vitals(gmcp.Char.Vitals or {});c.defense.numb_observe(c,"vitals",gmcp.Char.Vitals);combat_v2_tick()
+end)
 for _,kind in ipairs({"Groups","List"})do
  local event="gmcp.Char.Skills."..kind
  handler(event,function()class_ingress("Char.Skills."..kind,gmcp.Char.Skills[kind]);buff_snapshot(event);c.defense.numb_observe(c,kind=="List"and"skills"or"groups",gmcp.Char.Skills[kind]);combat_v2_tick()end)
@@ -1115,6 +1152,7 @@ c.alias=tempAlias([[^cv2(?:\s+(.*))?$]],function()
  elseif cmd=="defs"or cmd=="defences"then ok,why=combat_v2_buffs("show",rest)
  elseif cmd=="class"then print(c.class_router.status(c.current))
  elseif cmd=="numb"then ok,why=combat_v2_numb(rest)
+ elseif cmd=="curatives"then ok,why=combat_v2_curatives(rest)
  elseif cmd=="defense" then ok,why=combat_v2_defense(rest)
  elseif cmd=="curing" then if rest=="on" or rest=="off" then ok,why=combat_v2_set_curing(rest=="on") else ok,why=false,"cv2 curing on|off" end
  elseif cmd=="reload" then dofile(root.."bootstrap.lua")

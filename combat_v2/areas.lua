@@ -82,14 +82,18 @@ function M.auto_scope(s)
   end
  end
  local row=chosen and M.catalog[chosen]
- reason=reason or (not row and 'unknown native area; no approved catalog')
-  or (row and (row.requires_rooms or chosen=='tiyen')and 'restricted encounter/room preset; explicit review required')
- if not h.area_auto or h.auto_scope_area~=s.room.area or h.area_auto_hold~=reason or p and(p.area~=s.room.area or p.id~=chosen)then
+ -- Exact mV is Aetolia's aggressive-monster metadata. In an otherwise
+ -- unknown area, BASH may still defend against those room-local entities;
+ -- ordinary m NPCs continue to require an approved area catalog.
+ local aggressive_only=not row and not reason
+ reason=reason or (row and (row.requires_rooms or chosen=='tiyen')and 'restricted encounter/room preset; explicit review required')
+ if not h.area_auto or h.auto_scope_area~=s.room.area or h.area_auto_hold~=reason
+  or h.area_auto_aggressive_only~=aggressive_only or p and(p.area~=s.room.area or p.id~=chosen)then
   h.preset=nil;h.verified_generation=nil;h.auto_certificate=nil;h.area_dirty=true
   h.query=nil;h.target_name=nil
-  if not reason then h.preset={id=chosen,area=s.room.area,automatic=true,encounter={},cutter_limit=4}end
+  if not reason and row then h.preset={id=chosen,area=s.room.area,automatic=true,encounter={},cutter_limit=4}end
  end
- h.area_auto=true;h.auto_scope_area=s.room.area;h.area_auto_hold=reason
+ h.area_auto=true;h.auto_scope_area=s.room.area;h.area_auto_hold=reason;h.area_auto_aggressive_only=aggressive_only
  return true,reason
 end
 function M.auto_certified(s)
@@ -154,7 +158,8 @@ local function defendable(s,it)
  local n=key(it.name)
  -- Unknown flags/icons are not proof of a free, hostile NPC. In particular
  -- reject player, corpse, loyal, vendor and mount metadata, not just names.
- if it.attrib~='m'and not(it.attrib==''and it.icon=='monster')then return false end
+ local flags=type(it.attrib)=='string'and it.attrib or ''
+ if flags~='m'and flags~='mV'and not(flags==''and it.icon=='monster')then return false end
  if it.icon~=nil and it.icon~='monster'and it.icon~='face-angry-horns'then return false end
  if protected[n]or n:find('guard',1,true)or n:find('loyal',1,true)or n:match('%f[%a]mounts?%f[%A]')or n:match('%f[%a]mounted%f[%A]')or n:find('horse',1,true)or n:find('steed',1,true)or n:match('%f[%a]rocs?%f[%A]')then return false end
  if s.policy and s.policy.players and s.policy.players[n]then return false end
@@ -182,7 +187,7 @@ function M.manual_pick(s,items)
    -- Include excluded identities in ambiguity; do not silently pick another kind.
    if kind and kind~=n then m.hold='ambiguous room NPC keyword; use numeric ID';return nil,m.hold end
    kind=n
-   if not defendable(s,it)or it.attrib~='m'or(s.hunting.killed_ids or {})[tostring(id)]then
+   if not defendable(s,it)or(it.attrib~='m'and it.attrib~='mV')or(s.hunting.killed_ids or {})[tostring(id)]then
     m.hold='manual target is protected or not a positively identified NPC';return nil,m.hold
    end
    if not found or tonumber(id)<tonumber(found)then found=tostring(id)end
@@ -388,6 +393,10 @@ function M.pick(s,items,wanted)
    local name=key(it.name);local r=row.mobs[name]
    if name=='a crazed nazetu cutter'then cutters=cutters+1 end
    local priority=r and r.priority
+   -- Aetolia's live room list currently reports aggressive denizens either as
+   -- mV or as ordinary m with the native hostile face icon.
+   local aggressive=it.attrib=='mV'or(it.attrib=='m'and it.icon=='face-angry-horns')
+   if s.hunting.area_auto and aggressive and defendable(s,it)then priority=math.max(priority or 0,900)end
    if M.defensive_eligible(s,id)then priority=1000 end
    if e then
     local desired=p and p.encounter[e.role]
