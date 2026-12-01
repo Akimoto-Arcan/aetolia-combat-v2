@@ -149,7 +149,7 @@ local function defense_click(action,rest)
 end
 local function defense_rows(c,state,filter)
  local rows={};local seen={}
- local class=defense_class(state):upper()
+ local class_name=defense_class(state);local class=class_name:upper()
  for _,e in ipairs(c.buffs.rows(state))do
   if type(e.key)=="string" and e.key:match("^[%a][%w_]*$") and not seen[e.key] then
    seen[e.key]=true
@@ -160,6 +160,19 @@ local function defense_rows(c,state,filter)
    local client=e.owner==class or e.owner=="BUFFS"or e.owner=="SKILL"or e.owner=="TATTOO"or e.owner=="CURATIVE MANUAL"or e.owner=="CURATIVE"
    if not foreign and (filter=="ALL" or filter=="ACTIVE" and e.active==true or filter=="CLIENT" and client or e.owner==filter) then rows[#rows+1]=e end
   end
+ end
+ -- Put defenses that the active class can actually produce ahead of shared
+ -- utilities and metadata-only observations. Preserve backend order within
+ -- each tier so paging is deterministic and legacy/manual rows are unchanged.
+ local composed=false;for _,e in ipairs(rows)do if e.class~=nil and e.relevant~=nil then composed=true;break end end
+ if composed then
+  local ranked={}
+  for i,e in ipairs(rows)do
+   local tier=e.producer==class_name and 1 or e.owner==class and 2 or e.class=="shared" and 3 or e.control=="native" and 4 or 5
+   ranked[#ranked+1]={entry=e,tier=tier,index=i}
+  end
+  table.sort(ranked,function(a,b)return a.tier<b.tier or a.tier==b.tier and a.index<b.index end)
+  rows={};for _,r in ipairs(ranked)do rows[#rows+1]=r.entry end
  end
  return rows
 end

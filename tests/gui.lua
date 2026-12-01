@@ -318,7 +318,7 @@ repeat
  local page=archive_manager.page;reloaded.defense_page(1)
  if archive_manager.page==page then break end
 until false
-assert(archives==12 and seen_rows.sublimation and seen_rows.veiled and seen_rows.daydream and not seen_rows.blindness and not seen_rows.deafness and seen_rows.cloak and seen_rows.nightsight and seen_rows.clarity and not seen_rows.weathering and not seen_rows.speed,'actual CLIENT projection lost class/shared/manual rows or included sensory/foreign/native')
+assert(archives==14 and seen_rows.sublimation and seen_rows.veiled and seen_rows.daydream and not seen_rows.blindness and not seen_rows.deafness and seen_rows.cloak and seen_rows.nightsight and seen_rows.clarity and not seen_rows.weathering and not seen_rows.speed,'actual CLIENT projection lost class/shared/manual rows or included sensory/foreign/native')
 -- Every composed row has explicit relevance. Sunder selections are inert catalog
 -- coverage: every current-class key is visible, but metadata alone grants no control.
 for _,class in ipairs({'Monk','Wayfarer','Earthcaller','Infiltrator','Archivist','Shapeshifter'})do
@@ -337,6 +337,11 @@ for _,class in ipairs({'Monk','Wayfarer','Earthcaller','Infiltrator','Archivist'
  for _,key in ipairs(actual.sunder_def_options[class:lower()])do assert(visible[key],'CLIENT hid Sunder '..class..' defense '..key)end
 end
 archive_state.player.class='Earthcaller';actual.set_class(archive_state,'Earthcaller');reloaded.defense_page(0,'ALL')
+local expected_earth={'constitution','heatshield','battlehymn','smothering','insulation','truth'}
+for i,key in ipairs(expected_earth)do
+ assert(archive_manager.rows[i].key==key,'Earthcaller producer not promoted ahead of shared rows: '..key)
+ contains(archive_manager.rows[i].info,'EARTHCALLER')
+end
 local earth_rows={}
 repeat
  for _,row in ipairs(archive_manager.rows)do if not row.info.hidden then earth_rows[row.key]=true end end

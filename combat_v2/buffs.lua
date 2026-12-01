@@ -315,7 +315,7 @@ function M.rows(s)
   local current_specific=class and relevant and e and (e.class==b.class or e.metadata_classes and e.metadata_classes[b.class])
   local class_control=class and relevant and not e.passive and not e.tracking_only and (routed_class or e.class==b.class or e.class=='shared')
   rows[#rows+1]={key=k,label=e and e.label or k,active=active,wanted=wanted,canonical_id=e and e.canonical_id,producer=routed_class,
-   owner=e and e.curative and 'CURATIVE' or native and 'FIRSTAID' or e and e.tattoo and 'TATTOO' or routed_class and 'BUFFS' or current_specific and b.class:upper() or e and e.owner or class and 'SKILL' or tattoo and 'TATTOO' or 'UNAVAILABLE',
+   owner=e and e.curative and 'CURATIVE' or native and 'FIRSTAID' or e and e.tattoo and 'TATTOO' or routed_class and b.class:upper() or current_specific and b.class:upper() or e and e.owner or class and 'SKILL' or tattoo and 'TATTOO' or 'UNAVAILABLE',
    control=native and 'native' or class_control and 'class' or 'observed',priority=pri,drain=e and e.drain==true or false,
    available=available,availability=reason,group=e and e.group,passive=e and e.passive or e and e.login_auto and tattoo and tattoo.active,
    required=k=='mindseye',class=e and e.class or 'shared',relevant=relevant,tracking_only=e and e.tracking_only or k=='daydream',
