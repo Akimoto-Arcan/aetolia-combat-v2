@@ -545,16 +545,24 @@ local function physical_observe(s,source,raw,record)
   local quash_target=line:match('^You arc an elegant crozier towards (.-), barbarous slivers of calcified bone leaping from the weapon to viciously shred its skin%.$')
   if quash_target then
    local leg=t.quash
-   if lower(quash_target)~=lower(tostring(t.label))or not leg or leg.ack or leg.rejected or record.seq<=leg.seq or record.at-leg.at>8 then
+   if lower(quash_target)~=lower(tostring(t.label))or not leg or leg.rejected or record.seq<=leg.seq or record.at-leg.at>8 then
     t.unknown='foreign/duplicate/late Quash receipt';return
    end
-   leg.ack=record.seq
+   if leg.ack then
+    if leg.ack_kind~='synthetic' or leg.flavor_ack or record.seq<=leg.ack then
+     t.unknown='foreign/duplicate/late Quash receipt';return
+    end
+    leg.flavor_ack=record.seq
+   else leg.ack=record.seq;leg.ack_kind='flavor' end
   elseif line:match('^You use ') then
-   local leg
-   if line=='You use Subjugation Quash on '..tostring(t.label)..'.' then leg=t.quash
-   elseif line=='You use Subjugation Splinter.' then leg=t.splinter end
-   if not leg or leg.ack or leg.rejected or record.seq<=leg.seq or record.at-leg.at>8 then t.unknown='foreign/duplicate/late own action';return end
-   leg.ack=record.seq
+   local leg;local kind
+   if line=='You use Subjugation Quash on '..tostring(t.label)..'.' then leg=t.quash;kind='synthetic'
+   elseif line=='You use Subjugation Splinter.' then leg=t.splinter;kind='synthetic' end
+   if not leg or leg.rejected or record.seq<=leg.seq or record.at-leg.at>8 then t.unknown='foreign/duplicate/late own action';return end
+   if leg.ack then
+    if leg.ack_kind~='flavor' or leg.synthetic_ack or record.seq<=leg.ack then t.unknown='foreign/duplicate/late own action';return end
+    leg.synthetic_ack=record.seq
+   else leg.ack=record.seq;leg.ack_kind=kind end
   end
  elseif source=='Char.Vitals' and type(raw)=='table' then
   for _,key in ipairs(t.rewield and {'rewield'} or {'quash','splinter'})do

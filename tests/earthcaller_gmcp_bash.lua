@@ -71,9 +71,13 @@ s.class_observations.life=1;s.class_observations.issued=issued
 s.earthcaller.physical={action=qa,seq=10,epoch=1,session='fixture',life=1,scope_epoch=1,character='Tester',
  generation=1,target='903',room=1,label='a skittering azure eld',id=issued.id,issued=issued,
  dispatching=false,quash={seq=10,at=100,channel='balance',transport=true}}
+local synthetic='You use Subjugation Quash on a skittering azure eld.'
 local receipt='You arc an elegant crozier towards a skittering azure eld, barbarous slivers of calcified bone leaping from the weapon to viciously shred its skin.'
-E.observe(s,'native.text',receipt,{source='native.text',at=100,seq=11,session='fixture',epoch=1})
-assert(s.earthcaller.physical.quash.ack==11,'exact live Quash flavor receipt must acknowledge issued transport')
+E.observe(s,'native.text',synthetic,{source='native.text',at=100,seq=11,session='fixture',epoch=1})
+E.observe(s,'native.text',receipt,{source='native.text',at=100,seq=12,session='fixture',epoch=1})
+assert(s.earthcaller.physical.quash.ack==11,'synthetic Quash receipt must acknowledge issued transport')
+assert(s.earthcaller.physical.quash.flavor_ack==12,'exact live flavor receipt must pair with synthetic Quash receipt')
+assert(not s.earthcaller.physical.unknown,'expected synthetic plus flavor Quash receipts must not poison continuation')
 s.class_observations.issued=nil;s.earthcaller.physical=nil
 
 -- The GMCP-only relaxation is BASH-scoped; PvP still requires strict proof.
